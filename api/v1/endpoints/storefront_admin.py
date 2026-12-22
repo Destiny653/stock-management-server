@@ -322,8 +322,11 @@ async def update_order_status(
     order_id: str,
     new_status: str = Query(..., pattern="^(pending|confirmed|processing|completed|paid|cancelled)$"),
     current_user: User = Depends(deps.get_current_active_user),
+    _: None = Depends(deps.require_active_subscription),
 ) -> Any:
-    """Update storefront order status."""
+    """Update storefront order status (requires active monthly subscription; notifies platform)."""
+    from models.alert import Alert, AlertType, AlertPriority
+
     org_id = current_user.organization_id
     if not org_id:
         raise HTTPException(status_code=400, detail="No organization associated with user")
@@ -338,8 +341,30 @@ async def update_order_status(
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
 
+    prev_status = str(order.status.value if hasattr(order.status, "value") else order.status)
     order.status = StorefrontOrderStatus(new_status)
     order.updated_at = datetime.utcnow()
+    history = list(order.status_history or [])
+    history.append({
+        "from_status": prev_status,
+        "to_status": new_status,
+        "updated_by": current_user.full_name or current_user.email,
+        "at": order.updated_at.isoformat(),
+    })
+    order.status_history = history
     await order.save()
 
-    return {"message": f"Order status updated to {new_status}", "order_ref": order.order_ref}
+    # Notify platform owner on global marketplace order progress
+    try:
+        await Alert(
+            organization_id="platform",
+            type=AlertType.STOREFRONT_ORDER,
+            priority=AlertPriority.MEDIUM,
+            title=f"Order {order.order_ref} → {new_status.title()}",
+            message=f"{order.org_name or 'Organization'} updated order {order.order_ref} from {prev_status} to {new_status}.",
+            action_url=f"/platform-store-management?ref={order.order_ref}",
+        ).create()
+    except Exception:
+        pass
+
+    return {"message": f"Order status updated to {new_status}", "order_ref": order.order_ref, "status": new_status}

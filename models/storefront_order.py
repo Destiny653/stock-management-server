@@ -41,6 +41,13 @@ class StorefrontOrder(Document):
     stripe_client_secret: Optional[str] = None
     stripe_payment_intent_id: Optional[str] = None
     status: StorefrontOrderStatus = StorefrontOrderStatus.PENDING
+    source: str = "storefront"              # "storefront" | "global_marketplace"
+    platform_checkout_ref: Optional[str] = None
+    location_id: Optional[str] = None
+    location_name: Optional[str] = None
+    org_name: Optional[str] = None
+    store_slug: Optional[str] = None
+    status_history: List[dict] = Field(default_factory=list)
     notes: Optional[str] = None
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(default_factory=datetime.utcnow)

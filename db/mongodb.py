@@ -106,3 +106,31 @@ async def init_db():
             StorePushSubscription,
         ]
     )
+    await ensure_marketplace_indexes(db)
+
+
+async def ensure_marketplace_indexes(database) -> None:
+    """Create compound, geo-lookup, and text indexes powering fast global marketplace queries."""
+    index_specs = [
+        ("products", [("status", 1), ("category", 1), ("created_at", -1)], {"name": "idx_mp_products_status_cat_created"}),
+        ("products", [("organization_id", 1), ("status", 1), ("created_at", -1)], {"name": "idx_mp_products_org_status_created"}),
+        ("products", [("is_on_promotion", 1), ("status", 1), ("updated_at", -1)], {"name": "idx_mp_products_promo_status_updated"}),
+        ("products", [("location_id", 1), ("status", 1)], {"name": "idx_mp_products_loc_status"}),
+        (
+            "products",
+            [("name", "text"), ("description", "text"), ("category", "text"), ("brand", "text")],
+            {"name": "idx_mp_products_text"},
+        ),
+        ("product_reviews", [("product_id", 1), ("is_approved", 1), ("created_at", -1)], {"name": "idx_mp_reviews_prod_approved_created"}),
+        ("product_reviews", [("organization_id", 1), ("is_approved", 1)], {"name": "idx_mp_reviews_org_approved"}),
+        ("locations", [("organization_id", 1), ("status", 1), ("city", 1)], {"name": "idx_mp_locations_org_status_city"}),
+        ("locations", [("latitude", 1), ("longitude", 1)], {"name": "idx_mp_locations_lat_lng"}),
+        ("organizations", [("status", 1), ("city", 1)], {"name": "idx_mp_orgs_status_city"}),
+    ]
+    for collection_name, keys, opts in index_specs:
+        try:
+            await database[collection_name].create_index(keys, background=True, **opts)
+        except Exception:
+            # Skip conflicting or unsupported index definitions without blocking startup
+            continue
+

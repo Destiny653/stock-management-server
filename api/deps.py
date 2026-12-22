@@ -101,39 +101,73 @@ async def get_organization_id(
 
     org_id = current_user.organization_id
 
-    # Always allow access to alerts so organizations can see billing/expiry messages
-    # even if their subscription is expired.
-    if request and request.url and request.url.path and request.url.path.startswith(f"{settings.API_V1_STR}/alerts"):
+    # Always allow read-only access to alerts and customer orders so expired orgs
+    # are never locked out from viewing incoming orders or billing notices.
+    req_path = (request.url.path if request and request.url else "") or ""
+    if req_path.startswith(f"{settings.API_V1_STR}/alerts"):
+        return org_id
+    if request and request.method == "GET" and (
+        req_path.startswith(f"{settings.API_V1_STR}/storefront-admin/orders")
+        or req_path.startswith(f"{settings.API_V1_STR}/marketplace/orders")
+        or req_path.startswith(f"{settings.API_V1_STR}/marketplace/subscription-status")
+    ):
         return org_id
 
-    # Enforce paywall/approval for business-staff requests.
-    org = await Organization.get(org_id)
-    if not org:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Organization not found",
-        )
-    now = datetime.utcnow()
-
-
-    # Approval gate (must be approved by platform-staff before services start)
-    if org.status == OrganizationStatus.PENDING:
+    sub_state = await evaluate_org_subscription(org_id)
+    if sub_state.get("pending_approval"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Organization is awaiting approval",
         )
+    if sub_state["active"]:
+        return org_id
 
-    # Hard blocks (suspended/inactive)
-    if org.status in (OrganizationStatus.SUSPENDED, OrganizationStatus.INACTIVE):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Organization subscription is not active",
-        )
+    raise HTTPException(
+        status_code=status.HTTP_402_PAYMENT_REQUIRED,
+        detail={
+            "code": "SUBSCRIPTION_REQUIRED",
+            "message": "Your subscription plan has expired. You can still view incoming customer orders, but processing orders requires an active monthly subscription.",
+            "monthly_fee": sub_state["monthly_fee"],
+            "currency": sub_state["currency"],
+            "plan": sub_state["plan"],
+            "expires_at": sub_state["expires_at"],
+        },
+    )
 
-    # Trial gate
+
+async def evaluate_org_subscription(org_id: str) -> dict:
+    """Evaluate an organization's subscription/trial status without logging users out or mutating access."""
+    from models.subscription_plan import SubscriptionPlan
+
+    org = await Organization.get(org_id)
+    if not org:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found")
+
+    now = datetime.utcnow()
+    plan_code = org.subscription_plan or org.subscription_plan_id or "starter"
+    plan_doc = await SubscriptionPlan.find_one({"code": plan_code})
+    monthly_fee = float(plan_doc.price_monthly) if plan_doc else 12000.0
+    currency = (plan_doc.currency if plan_doc else org.currency) or "XAF"
+
+    if org.status == OrganizationStatus.PENDING:
+        return {
+            "active": False,
+            "pending_approval": True,
+            "status": "pending",
+            "plan": plan_code,
+            "billing_cycle": org.billing_cycle or "monthly",
+            "expires_at": None,
+            "days_left": 0,
+            "monthly_fee": monthly_fee,
+            "currency": currency,
+            "can_process_orders": False,
+            "can_view_orders": True,
+        }
+
+    # Check active trial
     trial_expiry = org.trial_ends_at
     if trial_expiry and now <= trial_expiry:
-        days_left = (trial_expiry.date() - now.date()).days
+        days_left = max(0, (trial_expiry.date() - now.date()).days)
         if days_left <= 7:
             await create_subscription_expiry_alert(
                 organization=org,
@@ -141,10 +175,21 @@ async def get_organization_id(
                 days_left=days_left,
                 action_url=f"OrganizationMembers?id={org.id}",
             )
-        return org_id
+        return {
+            "active": True,
+            "pending_approval": False,
+            "status": "trial",
+            "plan": plan_code,
+            "billing_cycle": org.billing_cycle or "monthly",
+            "expires_at": trial_expiry.isoformat(),
+            "days_left": days_left,
+            "monthly_fee": monthly_fee,
+            "currency": currency,
+            "can_process_orders": True,
+            "can_view_orders": True,
+        }
 
-    # Subscription gate based on latest completed organization payment.
-    # Note: frontend sets billing cycle, but payments can still be used to compute next billing.
+    # Check latest completed payment
     last_completed = await OrganizationPayment.find(
         {"organization_id": org_id, "status": "completed"}
     ).sort("-created_at").limit(1).to_list()
@@ -153,25 +198,20 @@ async def get_organization_id(
     if last_completed:
         last_payment = last_completed[0]
         base_date = last_payment.payment_date or last_payment.created_at
-        next_billing_date: Optional[datetime] = None
-
         if org.billing_cycle == "yearly":
-            # Keep same month/day when possible.
             year = base_date.year + 1
             day = min(base_date.day, calendar.monthrange(year, base_date.month)[1])
             next_billing_date = base_date.replace(year=year, day=day)
         else:
-            # monthly - keep same day when possible
-            months = 1
-            month_index = base_date.month - 1 + months
+            month_index = base_date.month
             year = base_date.year + month_index // 12
             month = (month_index % 12) + 1
             day = min(base_date.day, calendar.monthrange(year, month)[1])
             next_billing_date = base_date.replace(year=year, month=month, day=day)
 
-        if next_billing_date and now <= next_billing_date:
-            subscription_expiry = next_billing_date
-            days_left = (next_billing_date.date() - now.date()).days
+        subscription_expiry = next_billing_date
+        if now <= next_billing_date:
+            days_left = max(0, (next_billing_date.date() - now.date()).days)
             if days_left <= 7:
                 await create_subscription_expiry_alert(
                     organization=org,
@@ -179,34 +219,65 @@ async def get_organization_id(
                     days_left=days_left,
                     action_url=f"OrganizationMembers?id={org.id}",
                 )
-            return org_id
-        subscription_expiry = next_billing_date
+            return {
+                "active": True,
+                "pending_approval": False,
+                "status": "active",
+                "plan": plan_code,
+                "billing_cycle": org.billing_cycle or "monthly",
+                "expires_at": next_billing_date.isoformat(),
+                "days_left": days_left,
+                "monthly_fee": monthly_fee,
+                "currency": currency,
+                "can_process_orders": True,
+                "can_view_orders": True,
+            }
 
-    # If the organization is explicitly ACTIVE (enabled/approved by platform admin), grant access
-    if org.status == OrganizationStatus.ACTIVE:
-        return org_id
-
-    # Expired (trial + subscription). Mark suspended to keep everything in sync.
-    if org.status != OrganizationStatus.SUSPENDED:
-        org.status = OrganizationStatus.SUSPENDED
-        org.updated_at = datetime.utcnow()
-        await org.save()
-
-    # If we can determine an expiry date, create an alert for the organization.
     expiry_for_alert = subscription_expiry or trial_expiry
     if expiry_for_alert:
-        days_left = (expiry_for_alert.date() - now.date()).days
         await create_subscription_expiry_alert(
             organization=org,
             expiry_date=expiry_for_alert,
-            days_left=max(days_left, 0),
+            days_left=0,
             action_url=f"OrganizationMembers?id={org.id}",
         )
 
-    raise HTTPException(
-        status_code=status.HTTP_403_FORBIDDEN,
-        detail="Organization subscription has expired",
-    )
+    return {
+        "active": False,
+        "pending_approval": False,
+        "status": "expired",
+        "plan": plan_code,
+        "billing_cycle": org.billing_cycle or "monthly",
+        "expires_at": expiry_for_alert.isoformat() if expiry_for_alert else None,
+        "days_left": 0,
+        "monthly_fee": monthly_fee,
+        "currency": currency,
+        "can_process_orders": False,
+        "can_view_orders": True,
+    }
+
+
+async def require_active_subscription(
+    current_user: User = Depends(get_current_active_user),
+) -> None:
+    """Enforce active monthly subscription on order-processing actions without logging users out."""
+    if current_user.user_type == "platform-staff":
+        return
+    if not current_user.organization_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No organization associated with user")
+    sub_state = await evaluate_org_subscription(current_user.organization_id)
+    if not sub_state["active"]:
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail={
+                "code": "SUBSCRIPTION_REQUIRED",
+                "message": "Your subscription plan has expired. You can still view orders, but processing requires an active monthly fee.",
+                "monthly_fee": sub_state["monthly_fee"],
+                "currency": sub_state["currency"],
+                "plan": sub_state["plan"],
+                "expires_at": sub_state["expires_at"],
+            },
+        )
 
 
 async def get_location_scope(

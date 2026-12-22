@@ -30,6 +30,7 @@ from api.v1.endpoints import (
     finance,
     commercial_billing,
     stock_transfers,
+    marketplace,
 )
 
 
@@ -122,3 +123,6 @@ api_router.include_router(storefront.router, prefix="/storefront", tags=["Public
 
 # Storefront Admin
 api_router.include_router(storefront_admin.router, prefix="/storefront-admin", tags=["Storefront Admin"])
+
+# Global Platform Marketplace (cross-org)
+api_router.include_router(marketplace.router, prefix="/marketplace", tags=["Global Marketplace"])
