@@ -1417,3 +1417,61 @@ async def marketplace_buyer_orders(authorization: Optional[str] = Header(default
     return {"orders": matched}
 
 
+@router.get("/notifications")
+async def marketplace_notifications(
+    recipient: Optional[str] = "all",
+    current_user=Depends(__import__("api.deps", fromlist=["get_current_active_user"]).get_current_active_user),
+) -> Any:
+    """Return marketplace order & status notifications for platform staff or an organization."""
+    from models.alert import Alert, AlertType
+
+    is_platform = current_user.user_type == "platform-staff"
+    query: dict[str, Any] = {"type": AlertType.STOREFRONT_ORDER, "is_dismissed": False}
+    if not is_platform:
+        if not current_user.organization_id:
+            return {"notifications": [], "unread_count": 0}
+        query["organization_id"] = current_user.organization_id
+    elif recipient == "platform":
+        query["organization_id"] = "platform"
+    elif recipient == "organization":
+        query["organization_id"] = {"$ne": "platform"}
+
+    alerts = await Alert.find(query).sort(-Alert.created_at).limit(100).to_list()
+    notifications = [
+        {
+            "id": str(a.id),
+            "recipient": "platform" if a.organization_id == "platform" else "organization",
+            "store_slug": None,
+            "org_name": None if a.organization_id == "platform" else a.organization_id,
+            "order_ref": None,
+            "kind": "status_update" if "Status Update" in (a.title or "") else "order_received",
+            "title": a.title or "",
+            "message": a.message or "",
+            "is_read": bool(a.is_read),
+            "created_at": a.created_at.isoformat() if a.created_at else "",
+        }
+        for a in alerts
+    ]
+    unread_count = sum(1 for n in notifications if not n["is_read"])
+    return {"notifications": notifications, "unread_count": unread_count}
+
+
+@router.post("/notifications/mark-read")
+async def marketplace_mark_notifications_read(
+    current_user=Depends(__import__("api.deps", fromlist=["get_current_active_user"]).get_current_active_user),
+) -> Any:
+    """Mark visible marketplace notifications as read."""
+    from models.alert import Alert, AlertType
+
+    is_platform = current_user.user_type == "platform-staff"
+    query: dict[str, Any] = {"type": AlertType.STOREFRONT_ORDER, "is_read": False}
+    if not is_platform:
+        if not current_user.organization_id:
+            return {"ok": True, "updated": 0}
+        query["organization_id"] = current_user.organization_id
+
+    alerts = await Alert.find(query).to_list()
+    for a in alerts:
+        a.is_read = True
+        await a.save()
+    return {"ok": True, "updated": len(alerts)}
