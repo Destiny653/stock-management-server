@@ -32,6 +32,7 @@ class Organization(Document):
     billing_cycle: str = "monthly"  # "monthly" | "yearly"
     trial_ends_at: Optional[datetime] = None
     storage_capacity_kb: Optional[int] = None
+    subscription_manually_expired: bool = False
 
     # Backward-compatible fields (older naming)
     subscription_plan_id: Optional[str] = None

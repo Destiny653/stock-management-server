@@ -273,6 +273,7 @@ def _serialize_product(
         "distance_km": distance_km,
         "store_slug": org_entry.get("slug"),
         "store_name": org_entry.get("name"),
+        "store_logo_url": org_entry.get("logo_url"),
         "has_storefront": bool(org_entry.get("has_storefront")),
         "created_at": p.created_at.isoformat(),
     }
@@ -913,6 +914,21 @@ async def marketplace_list_orders(
         query["status"] = status
 
     orders = await StorefrontOrder.find(query).sort("-created_at").limit(100).to_list()
+    by_id, _ = await _load_org_directory()
+
+    subscriptions_map: Dict[str, Any] = {}
+    if current_user.user_type == "platform-staff":
+        for oid, entry in by_id.items():
+            slug = entry.get("slug") or oid
+            try:
+                subscriptions_map[slug] = await evaluate_org_subscription(oid)
+            except Exception:
+                continue
+    elif current_user.organization_id and sub_state is not None:
+        own_entry = by_id.get(current_user.organization_id, {})
+        slug = own_entry.get("slug") or current_user.organization_id
+        subscriptions_map[slug] = sub_state
+
     return {
         "orders": [
             {
@@ -928,6 +944,7 @@ async def marketplace_list_orders(
                 "customer_email": o.customer_email,
                 "items": [i.model_dump() for i in (o.items or [])],
                 "total": o.total,
+                "currency": by_id.get(getattr(o, "organization_id", "") or "", {}).get("currency", "CFAF"),
                 "payment_method": o.payment_method,
                 "status": str(o.status.value if hasattr(o.status, "value") else o.status),
                 "status_history": getattr(o, "status_history", []) or [],
@@ -937,6 +954,7 @@ async def marketplace_list_orders(
             for o in orders
         ],
         "subscription": sub_state,
+        "subscriptions": subscriptions_map,
     }
 
 
@@ -1007,6 +1025,93 @@ async def marketplace_subscription_status(
             "can_view_orders": True,
         }
     return await evaluate_org_subscription(current_user.organization_id)
+
+
+@router.post("/subscription/update")
+async def marketplace_update_subscription(
+    payload: dict,
+    current_user=Depends(__import__("api.deps", fromlist=["get_current_active_user"]).get_current_active_user),
+) -> Any:
+    """Activate or expire an organization's marketplace order-processing subscription (Platform Staff only)."""
+    from datetime import timedelta
+    from api.deps import evaluate_org_subscription
+    from models.alert import Alert, AlertType, AlertPriority
+    from models.organization_payment import OrganizationPayment, OPStatus, OPaymentMethod, OPaymentType
+
+    if current_user.user_type != "platform-staff":
+        raise HTTPException(
+            status_code=403,
+            detail="Only platform staff can change an organization's subscription status.",
+        )
+
+    store_slug = str(payload.get("store_slug") or "").strip()
+    if not store_slug:
+        raise HTTPException(status_code=400, detail="store_slug is required.")
+    if not isinstance(payload.get("active"), bool):
+        raise HTTPException(status_code=400, detail="active must be a boolean.")
+    next_active: bool = payload["active"]
+
+    sf_cfg = await StorefrontConfig.find_one({"slug": store_slug})
+    org: Optional[Organization] = None
+    if sf_cfg:
+        org = await Organization.get(sf_cfg.organization_id)
+    if not org:
+        org = await Organization.find_one({"code": store_slug})
+    if not org:
+        raise HTTPException(status_code=404, detail="Organization not found for store_slug.")
+
+    now = datetime.utcnow()
+    if next_active:
+        org.subscription_manually_expired = False
+        if org.status == OrganizationStatus.PENDING:
+            org.status = OrganizationStatus.ACTIVE
+        org.updated_at = now
+        await org.save()
+
+        sub_check = await evaluate_org_subscription(str(org.id))
+        if not sub_check.get("active"):
+            await OrganizationPayment(
+                organization_id=str(org.id),
+                subscription_plan_id=org.subscription_plan or org.subscription_plan_id or "starter",
+                amount=float(sub_check.get("monthly_fee") or 12000.0),
+                currency=str(sub_check.get("currency") or org.currency or "XAF"),
+                payment_method=OPaymentMethod.OTHER,
+                payment_type=OPaymentType.RENEWAL,
+                billing_period=org.billing_cycle or "monthly",
+                status=OPStatus.COMPLETED,
+                payment_date=now,
+                next_billing_date=now + timedelta(days=30),
+                notes=f"Subscription activated via Platform Store Management by {current_user.email}.",
+            ).create()
+    else:
+        org.subscription_manually_expired = True
+        org.updated_at = now
+        await org.save()
+
+    updated_sub = await evaluate_org_subscription(str(org.id))
+    invalidate_marketplace_cache()
+
+    try:
+        await Alert(
+            organization_id=str(org.id),
+            type=AlertType.STOREFRONT_ORDER,
+            priority=AlertPriority.MEDIUM if next_active else AlertPriority.HIGH,
+            title=(
+                f"Subscription Activated: {org.name}"
+                if next_active
+                else f"Subscription Expired: {org.name}"
+            ),
+            message=(
+                f"Order processing has been unlocked for {org.name}."
+                if next_active
+                else f"Order processing is gated for {org.name}. Existing orders remain readable."
+            ),
+            action_url="/platform-store-management",
+        ).create()
+    except Exception:
+        pass
+
+    return {"store_slug": store_slug, "subscription": updated_sub}
 
 
 @router.get("/operations")
@@ -1086,6 +1191,93 @@ async def marketplace_operations(
     ]
 
     return {"locations": loc_out, "staff": staff_out}
+
+
+@router.post("/operations/locations", status_code=201)
+async def marketplace_create_location(
+    payload: dict,
+    current_user=Depends(__import__("api.deps", fromlist=["get_current_active_user"]).get_current_active_user),
+) -> Any:
+    """Create a real store, warehouse, fulfillment center, or branch location in MongoDB."""
+    from models.location import LocationType
+
+    name = str(payload.get("name") or "").strip()
+    city = str(payload.get("city") or "").strip()
+    address = str(payload.get("address") or "").strip()
+    type_raw = str(payload.get("type") or "store").strip().lower()
+    store_slug = str(payload.get("store_slug") or "").strip()
+
+    allowed_types = {
+        "store": LocationType.STORE,
+        "warehouse": LocationType.WAREHOUSE,
+        "fulfillment_center": LocationType.FULFILLMENT_CENTER,
+        "branch": LocationType.BRANCH,
+    }
+    if not name or len(name) > 120:
+        raise HTTPException(status_code=400, detail="Location name is required (max 120 chars).")
+    if not city or len(city) > 100:
+        raise HTTPException(status_code=400, detail="City is required (max 100 chars).")
+    if len(address) > 250:
+        raise HTTPException(status_code=400, detail="Address is too long (max 250 chars).")
+    if type_raw not in allowed_types:
+        raise HTTPException(status_code=400, detail="Invalid location type.")
+
+    org: Optional[Organization] = None
+    if current_user.user_type == "platform-staff":
+        if store_slug:
+            sf_cfg = await StorefrontConfig.find_one({"slug": store_slug})
+            if sf_cfg:
+                org = await Organization.get(sf_cfg.organization_id)
+            if not org:
+                org = await Organization.find_one({"code": store_slug})
+        if not org:
+            raise HTTPException(status_code=404, detail="Target organization not found.")
+    else:
+        if not current_user.organization_id:
+            raise HTTPException(status_code=403, detail="No organization assigned.")
+        org = await Organization.get(current_user.organization_id)
+        if not org:
+            raise HTTPException(status_code=404, detail="Organization not found.")
+
+    org_id = str(org.id)
+    if not store_slug:
+        cfg = await StorefrontConfig.find_one({"organization_id": org_id})
+        store_slug = cfg.slug if cfg else org.code
+
+    loc = Location(
+        organization_id=org_id,
+        name=name,
+        type=allowed_types[type_raw],
+        status=LocationStatus.ACTIVE,
+        city=city,
+        address=address,
+        country=org.country or "Cameroon",
+        allow_pos=type_raw in ("store", "branch"),
+    )
+    await loc.create()
+    invalidate_marketplace_cache()
+
+    return {
+        "location": {
+            "id": str(loc.id),
+            "name": loc.name,
+            "type": type_raw,
+            "city": loc.city,
+            "address": loc.address,
+            "status": "active",
+            "org_name": org.name,
+            "store_slug": store_slug,
+            "currency": org.currency or "CFAF",
+            "revenue": 0.0,
+            "orders_fulfilled": 0,
+            "pending_orders": 0,
+            "stock_units": 0,
+            "low_stock_skus": 0,
+            "fulfillment_rate": 100.0,
+            "staff_count": 0,
+            "staff_ids": [],
+        }
+    }
 
 
 @router.put("/operations/staff/{staff_id}/locations")
@@ -1280,6 +1472,36 @@ async def marketplace_subscribe_email(payload: dict) -> Any:
     }
 
 
+@router.get("/email-subscribers")
+async def marketplace_list_email_subscribers(
+    current_user=Depends(__import__("api.deps", fromlist=["get_current_active_user"]).get_current_active_user),
+) -> Any:
+    """List marketplace email alert subscribers from MongoDB (Platform Staff only)."""
+    if current_user.user_type != "platform-staff":
+        raise HTTPException(
+            status_code=403,
+            detail="Only platform staff can view email subscribers.",
+        )
+    db = Product.get_motor_collection().database
+    docs = await db["marketplace_email_subscribers"].find({}).sort("created_at", -1).limit(500).to_list(length=500)
+    subscribers = [
+        {
+            "id": str(d["_id"]),
+            "email": d.get("email", ""),
+            "name": d.get("name"),
+            "whatsapp_phone": d.get("whatsapp_phone"),
+            "preferences": d.get("preferences") or {
+                "order_updates": True,
+                "promotions": True,
+                "new_arrivals": True,
+            },
+            "created_at": d.get("created_at", ""),
+        }
+        for d in docs
+    ]
+    return {"subscribers": subscribers, "total": len(subscribers)}
+
+
 @router.post("/buyer/register", dependencies=[Depends(rate_limit(10, 60, name="mp_buyer_reg"))])
 async def marketplace_buyer_register(payload: dict) -> Any:
     """Create a buyer tracking account keyed by WhatsApp phone with a hashed PIN or password."""
@@ -1415,6 +1637,39 @@ async def marketplace_buyer_orders(authorization: Optional[str] = Header(default
     all_orders = await StorefrontOrder.find_all().sort(-StorefrontOrder.created_at).limit(200).to_list()
     matched = [_serialize_buyer_order(o) for o in all_orders if _normalize_phone(o.customer_phone) == phone_norm]
     return {"orders": matched}
+
+
+@router.get("/buyer/me")
+async def marketplace_buyer_me(authorization: Optional[str] = Header(default=None)) -> Any:
+    """Return profile and order history for the authenticated buyer."""
+    from models.storefront_order import StorefrontOrder
+
+    buyer_id = _verify_buyer_token(authorization)
+    if not buyer_id:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    db = Product.get_motor_collection().database
+    try:
+        oid = PydanticObjectId(buyer_id)
+    except Exception:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    doc = await db["marketplace_buyers"].find_one({"_id": oid})
+    if not doc:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    phone_norm = doc["whatsapp_normalized"]
+    all_orders = await StorefrontOrder.find_all().sort(-StorefrontOrder.created_at).limit(200).to_list()
+    matched = [_serialize_buyer_order(o) for o in all_orders if _normalize_phone(o.customer_phone) == phone_norm]
+    return {
+        "buyer": {
+            "id": str(doc["_id"]),
+            "full_name": doc.get("full_name", "Shopper"),
+            "whatsapp_phone": doc.get("whatsapp_phone", ""),
+            "email": doc.get("email"),
+            "auth_mode": doc.get("auth_mode", "pin"),
+            "order_count": len(matched),
+            "created_at": doc.get("created_at", ""),
+        },
+        "orders": matched,
+    }
 
 
 @router.get("/notifications")

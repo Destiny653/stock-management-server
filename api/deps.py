@@ -164,6 +164,21 @@ async def evaluate_org_subscription(org_id: str) -> dict:
             "can_view_orders": True,
         }
 
+    if getattr(org, "subscription_manually_expired", False):
+        return {
+            "active": False,
+            "pending_approval": False,
+            "status": "expired",
+            "plan": plan_code,
+            "billing_cycle": org.billing_cycle or "monthly",
+            "expires_at": now.isoformat(),
+            "days_left": 0,
+            "monthly_fee": monthly_fee,
+            "currency": currency,
+            "can_process_orders": False,
+            "can_view_orders": True,
+        }
+
     # Check active trial
     trial_expiry = org.trial_ends_at
     if trial_expiry and now <= trial_expiry:
