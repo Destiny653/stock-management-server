@@ -1,4 +1,4 @@
-from typing import Optional, List
+from typing import Any, Dict, Optional, List
 from beanie import Document
 from pydantic import Field
 from datetime import datetime
@@ -14,6 +14,7 @@ class PlatformSettings(Document):
         "orange",
         "stripe",
     ])
+    marketplace_theme: Optional[Dict[str, Any]] = None
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(default_factory=datetime.utcnow)
 

@@ -1475,3 +1475,137 @@ async def marketplace_mark_notifications_read(
         a.is_read = True
         await a.save()
     return {"ok": True, "updated": len(alerts)}
+
+
+# ── Global Marketplace Theme & Font Persistence ────────────────────────────────
+
+_DEFAULT_MARKETPLACE_THEME: Dict[str, Any] = {
+    "template_id": "default",
+    "use_custom": False,
+    "theme": {
+        "primary_color": "#1a5d6a",
+        "secondary_color": "#0f2f36",
+        "accent_color": "#9bd1db",
+        "background_color": "#f7f8f9",
+        "text_color": "#0f172a",
+        "heading_font": "Plus Jakarta Sans",
+        "body_font": "Plus Jakarta Sans",
+        "border_radius": "0.75rem",
+        "card_color": "#FFFFFF",
+    },
+}
+
+_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+_FONT_FAMILY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 \-]{0,59}$")
+_BORDER_RADIUS_RE = re.compile(r"^\d+(?:\.\d+)?(?:px|rem|em|%)$")
+_TEMPLATE_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
+_THEME_COLOR_KEYS = (
+    "primary_color",
+    "secondary_color",
+    "accent_color",
+    "background_color",
+    "text_color",
+    "card_color",
+)
+
+
+def _merge_with_default_theme(stored: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    defaults = _DEFAULT_MARKETPLACE_THEME["theme"]
+    raw_theme = stored.get("theme") if isinstance(stored, dict) and isinstance(stored.get("theme"), dict) else {}
+    merged_theme = dict(defaults)
+    for key in (*_THEME_COLOR_KEYS, "heading_font", "body_font", "border_radius"):
+        val = raw_theme.get(key)
+        if isinstance(val, str) and val.strip():
+            merged_theme[key] = val.strip()
+    out: Dict[str, Any] = {
+        "template_id": str(stored.get("template_id") or "default") if isinstance(stored, dict) else "default",
+        "use_custom": bool(stored.get("use_custom", False)) if isinstance(stored, dict) else False,
+        "theme": merged_theme,
+    }
+    if isinstance(stored, dict) and stored.get("updated_at"):
+        out["updated_at"] = str(stored["updated_at"])
+    return out
+
+
+@router.get("/theme")
+async def get_marketplace_theme(response: Response) -> Any:
+    """Return persisted global marketplace theme & typography settings from MongoDB."""
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    settings = await PlatformSettings.find_one()
+    stored = getattr(settings, "marketplace_theme", None) if settings else None
+    return _merge_with_default_theme(stored)
+
+
+@router.put("/theme")
+async def update_marketplace_theme(
+    payload: dict,
+    response: Response,
+    current_user=Depends(__import__("api.deps", fromlist=["get_current_active_user"]).get_current_active_user),
+) -> Any:
+    """Persist global marketplace theme colors & font families to MongoDB (Platform Staff only)."""
+    if current_user.user_type != "platform-staff":
+        raise HTTPException(
+            status_code=403,
+            detail="Only platform staff can update the global marketplace theme.",
+        )
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+
+    settings = await PlatformSettings.find_one()
+    if not settings:
+        settings = PlatformSettings()
+
+    current = _merge_with_default_theme(getattr(settings, "marketplace_theme", None))
+    next_theme = dict(current["theme"])
+
+    template_id = current["template_id"]
+    if payload.get("template_id") is not None:
+        raw_tpl = str(payload.get("template_id")).strip()
+        if not _TEMPLATE_ID_RE.match(raw_tpl):
+            raise HTTPException(status_code=400, detail="Invalid template_id.")
+        template_id = raw_tpl
+
+    use_custom = current["use_custom"]
+    if payload.get("use_custom") is not None:
+        if not isinstance(payload.get("use_custom"), bool):
+            raise HTTPException(status_code=400, detail="use_custom must be a boolean.")
+        use_custom = payload["use_custom"]
+
+    incoming_theme = payload.get("theme")
+    if incoming_theme is not None:
+        if not isinstance(incoming_theme, dict):
+            raise HTTPException(status_code=400, detail="theme must be an object.")
+        for key in _THEME_COLOR_KEYS:
+            if incoming_theme.get(key) is not None:
+                val = str(incoming_theme[key]).strip()
+                if not _HEX_COLOR_RE.match(val):
+                    raise HTTPException(status_code=400, detail=f"Invalid hex color for {key}.")
+                next_theme[key] = val
+        for key in ("heading_font", "body_font"):
+            if incoming_theme.get(key) is not None:
+                val = str(incoming_theme[key]).strip()
+                if not _FONT_FAMILY_RE.match(val):
+                    raise HTTPException(status_code=400, detail=f"Invalid font family for {key}.")
+                next_theme[key] = val
+        if incoming_theme.get("border_radius") is not None:
+            val = str(incoming_theme["border_radius"]).strip()
+            if not _BORDER_RADIUS_RE.match(val):
+                raise HTTPException(status_code=400, detail="Invalid border_radius.")
+            next_theme["border_radius"] = val
+
+    now = datetime.utcnow()
+    saved_config: Dict[str, Any] = {
+        "template_id": template_id,
+        "use_custom": use_custom,
+        "theme": next_theme,
+        "updated_at": now.isoformat() + "Z",
+    }
+    settings.marketplace_theme = saved_config
+    settings.updated_at = now
+    await settings.save()
+    invalidate_marketplace_cache()
+
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    return saved_config
+
