@@ -9,7 +9,7 @@ from core.rate_limiter import rate_limit
 
 from models.organization import Organization, OrganizationStatus
 from models.storefront_config import StorefrontConfig
-from models.location import Location, LocationStatus
+from models.location import Location, LocationStatus, LocationType
 from models.product import Product
 from models.product_review import ProductReview
 from models.platform_settings import PlatformSettings
@@ -83,10 +83,17 @@ async def _load_org_directory() -> Tuple[Dict[str, Dict[str, Any]], List[Dict[st
     config_by_org = {c.organization_id: c for c in configs}
 
     locations = await Location.find(
-        {"organization_id": {"$in": org_ids}, "status": LocationStatus.ACTIVE}
+        {
+            "organization_id": {"$in": org_ids},
+            "status": LocationStatus.ACTIVE,
+            "type": {"$ne": LocationType.WAREHOUSE},
+        }
     ).to_list()
     locs_by_org: Dict[str, List[Location]] = {}
     for loc in locations:
+        loc_type = str(loc.type.value if hasattr(loc.type, "value") else loc.type).lower()
+        if loc_type == "warehouse":
+            continue
         locs_by_org.setdefault(loc.organization_id, []).append(loc)
 
     # Single aggregation for product counts & categories per org
@@ -141,14 +148,31 @@ async def _load_org_directory() -> Tuple[Dict[str, Dict[str, Any]], List[Dict[st
         oid = str(org.id)
         cfg = config_by_org.get(oid)
         org_locs = locs_by_org.get(oid, [])
-        # Prefer central hub with coordinates, else first active location with coords, else first
-        primary_loc = next(
-            (l for l in org_locs if l.is_central_hub and l.latitude is not None and l.longitude is not None),
-            None,
-        ) or next(
-            (l for l in org_locs if l.latitude is not None and l.longitude is not None),
-            None,
-        ) or (org_locs[0] if org_locs else None)
+        # Prefer active STORE location with pinned coordinates (never a warehouse)
+        def _loc_rank(l: Location) -> Tuple[int, int, int]:
+            ltype = str(l.type.value if hasattr(l.type, "value") else l.type).lower()
+            has_coords = 1 if (l.latitude is not None and l.longitude is not None) else 0
+            is_store = 1 if ltype == "store" else 0
+            is_hub = 1 if l.is_central_hub else 0
+            return (has_coords, is_store, is_hub)
+
+        ranked_locs = sorted(org_locs, key=_loc_rank, reverse=True)
+        primary_loc = ranked_locs[0] if ranked_locs else None
+        has_store_location = bool(
+            primary_loc and primary_loc.latitude is not None and primary_loc.longitude is not None
+        )
+        store_locations_by_id = {
+            str(l.id): {
+                "id": str(l.id),
+                "name": l.name,
+                "city": l.city or "",
+                "country": l.country or "Cameroon",
+                "address": l.address or "",
+                "latitude": l.latitude,
+                "longitude": l.longitude,
+            }
+            for l in ranked_locs
+        }
 
         lat = primary_loc.latitude if primary_loc else None
         lng = primary_loc.longitude if primary_loc else None
@@ -167,6 +191,10 @@ async def _load_org_directory() -> Tuple[Dict[str, Dict[str, Any]], List[Dict[st
             "name": store_name,
             "tagline": (cfg.tagline if cfg else None) or org.description,
             "logo_url": logo_url,
+            "location_id": str(primary_loc.id) if primary_loc else None,
+            "location_name": primary_loc.name if primary_loc else None,
+            "has_store_location": has_store_location,
+            "store_locations_by_id": store_locations_by_id,
             "city": city,
             "country": country,
             "address": address,
@@ -195,6 +223,9 @@ def _public_org_view(entry: Dict[str, Any], distance_km: Optional[float] = None)
         "name": entry["name"],
         "tagline": entry.get("tagline"),
         "logo_url": entry.get("logo_url"),
+        "location_id": entry.get("location_id"),
+        "location_name": entry.get("location_name"),
+        "has_store_location": bool(entry.get("has_store_location")),
         "city": entry.get("city") or "",
         "country": entry.get("country") or "",
         "address": entry.get("address") or "",
@@ -249,6 +280,17 @@ def _serialize_product(
     if not include_full_description and len(desc) > 180:
         desc = desc[:180] + "…"
 
+    # Always trace posted product to its owning STORE location (never a warehouse)
+    store_locs = org_entry.get("store_locations_by_id") or {}
+    product_loc = store_locs.get(str(p.location_id)) if getattr(p, "location_id", None) else None
+    resolved_lat = product_loc.get("latitude") if product_loc and product_loc.get("latitude") is not None else org_entry.get("latitude")
+    resolved_lng = product_loc.get("longitude") if product_loc and product_loc.get("longitude") is not None else org_entry.get("longitude")
+    resolved_city = (product_loc.get("city") if product_loc and product_loc.get("city") else None) or org_entry.get("city", "")
+    resolved_country = (product_loc.get("country") if product_loc and product_loc.get("country") else None) or org_entry.get("country", "")
+    resolved_address = (product_loc.get("address") if product_loc and product_loc.get("address") else None) or org_entry.get("address", "")
+    resolved_loc_id = (product_loc.get("id") if product_loc else None) or org_entry.get("location_id")
+    resolved_loc_name = (product_loc.get("name") if product_loc else None) or org_entry.get("location_name") or org_entry.get("name")
+
     return {
         "id": str(p.id),
         "name": p.name,
@@ -265,12 +307,15 @@ def _serialize_product(
         "review_count": rating[1],
         "is_on_promotion": is_on_promotion,
         "currency": org_entry.get("currency", "CFAF"),
-        "city": org_entry.get("city", ""),
-        "country": org_entry.get("country", ""),
-        "address": org_entry.get("address", ""),
-        "latitude": org_entry.get("latitude"),
-        "longitude": org_entry.get("longitude"),
+        "city": resolved_city,
+        "country": resolved_country,
+        "address": resolved_address,
+        "latitude": resolved_lat,
+        "longitude": resolved_lng,
         "distance_km": distance_km,
+        "store_location_id": resolved_loc_id,
+        "store_location_name": resolved_loc_name,
+        "has_pinned_location": bool(resolved_lat is not None and resolved_lng is not None),
         "store_slug": org_entry.get("slug"),
         "store_name": org_entry.get("name"),
         "store_logo_url": org_entry.get("logo_url"),
@@ -1764,7 +1809,14 @@ _THEME_COLOR_KEYS = (
 )
 
 
-def _merge_with_default_theme(stored: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+_DEFAULT_WHATSAPP_MESSAGE = "Hello StockFlow Market, I need help with a product or order."
+_WHATSAPP_PHONE_RE = re.compile(r"^[+0-9()\-\s]{7,24}$")
+
+
+def _merge_with_default_theme(
+    stored: Optional[Dict[str, Any]],
+    fallback_whatsapp: Optional[str] = None,
+) -> Dict[str, Any]:
     defaults = _DEFAULT_MARKETPLACE_THEME["theme"]
     raw_theme = stored.get("theme") if isinstance(stored, dict) and isinstance(stored.get("theme"), dict) else {}
     merged_theme = dict(defaults)
@@ -1772,10 +1824,20 @@ def _merge_with_default_theme(stored: Optional[Dict[str, Any]]) -> Dict[str, Any
         val = raw_theme.get(key)
         if isinstance(val, str) and val.strip():
             merged_theme[key] = val.strip()
+    if isinstance(stored, dict) and "whatsapp_number" in stored and isinstance(stored.get("whatsapp_number"), str):
+        whatsapp_number = stored["whatsapp_number"].strip()
+    elif isinstance(fallback_whatsapp, str):
+        whatsapp_number = fallback_whatsapp.strip()
+    else:
+        whatsapp_number = ""
+    raw_msg = stored.get("whatsapp_message") if isinstance(stored, dict) else None
+    whatsapp_message = raw_msg.strip() if isinstance(raw_msg, str) and raw_msg.strip() else _DEFAULT_WHATSAPP_MESSAGE
     out: Dict[str, Any] = {
         "template_id": str(stored.get("template_id") or "default") if isinstance(stored, dict) else "default",
         "use_custom": bool(stored.get("use_custom", False)) if isinstance(stored, dict) else False,
         "theme": merged_theme,
+        "whatsapp_number": whatsapp_number,
+        "whatsapp_message": whatsapp_message,
     }
     if isinstance(stored, dict) and stored.get("updated_at"):
         out["updated_at"] = str(stored["updated_at"])
@@ -1788,7 +1850,10 @@ async def get_marketplace_theme(response: Response) -> Any:
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     settings = await PlatformSettings.find_one()
     stored = getattr(settings, "marketplace_theme", None) if settings else None
-    return _merge_with_default_theme(stored)
+    fallback_wa = None
+    if settings:
+        fallback_wa = getattr(settings, "marketplace_whatsapp", None) or getattr(settings, "support_whatsapp", None)
+    return _merge_with_default_theme(stored, fallback_whatsapp=fallback_wa)
 
 
 @router.put("/theme")
@@ -1811,8 +1876,11 @@ async def update_marketplace_theme(
     if not settings:
         settings = PlatformSettings()
 
-    current = _merge_with_default_theme(getattr(settings, "marketplace_theme", None))
+    fallback_wa = getattr(settings, "marketplace_whatsapp", None) or getattr(settings, "support_whatsapp", None)
+    current = _merge_with_default_theme(getattr(settings, "marketplace_theme", None), fallback_whatsapp=fallback_wa)
     next_theme = dict(current["theme"])
+    whatsapp_number = current["whatsapp_number"]
+    whatsapp_message = current["whatsapp_message"]
 
     template_id = current["template_id"]
     if payload.get("template_id") is not None:
@@ -1826,6 +1894,23 @@ async def update_marketplace_theme(
         if not isinstance(payload.get("use_custom"), bool):
             raise HTTPException(status_code=400, detail="use_custom must be a boolean.")
         use_custom = payload["use_custom"]
+
+    if "whatsapp_number" in payload and payload["whatsapp_number"] is not None:
+        raw_wa = str(payload["whatsapp_number"]).strip()
+        if raw_wa:
+            digits = re.sub(r"\D", "", raw_wa)
+            if not _WHATSAPP_PHONE_RE.match(raw_wa) or not (7 <= len(digits) <= 15):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Enter a valid WhatsApp phone number (7 to 15 digits) or leave blank to hide.",
+                )
+        whatsapp_number = raw_wa
+
+    if "whatsapp_message" in payload and payload["whatsapp_message"] is not None:
+        raw_msg = str(payload["whatsapp_message"]).strip()
+        if len(raw_msg) > 280:
+            raise HTTPException(status_code=400, detail="WhatsApp greeting message must be 280 characters or fewer.")
+        whatsapp_message = raw_msg or _DEFAULT_WHATSAPP_MESSAGE
 
     incoming_theme = payload.get("theme")
     if incoming_theme is not None:
@@ -1854,9 +1939,12 @@ async def update_marketplace_theme(
         "template_id": template_id,
         "use_custom": use_custom,
         "theme": next_theme,
+        "whatsapp_number": whatsapp_number,
+        "whatsapp_message": whatsapp_message,
         "updated_at": now.isoformat() + "Z",
     }
     settings.marketplace_theme = saved_config
+    settings.marketplace_whatsapp = whatsapp_number
     settings.updated_at = now
     await settings.save()
     invalidate_marketplace_cache()

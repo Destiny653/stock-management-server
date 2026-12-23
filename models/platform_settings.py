@@ -5,6 +5,7 @@ from datetime import datetime
 
 class PlatformSettings(Document):
     support_whatsapp: Optional[str] = None
+    marketplace_whatsapp: Optional[str] = None
     support_email: Optional[str] = None
     platform_name: str = "StockFlow"
     default_currency: str = "CFAF"

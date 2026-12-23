@@ -9,6 +9,7 @@ router = APIRouter()
 
 class PlatformSettingsUpdate(BaseModel):
     support_whatsapp: Optional[str] = None
+    marketplace_whatsapp: Optional[str] = None
     support_email: Optional[str] = None
     platform_name: Optional[str] = None
     default_currency: Optional[str] = None
@@ -23,6 +24,7 @@ async def get_platform_settings() -> Any:
         # Return default if not initialized
         return {
             "support_whatsapp": "+237670000000",
+            "marketplace_whatsapp": "+237670000000",
             "support_email": "support@stockflow.com",
             "platform_name": "StockFlow",
             "default_currency": "CFAF",
@@ -48,7 +50,14 @@ async def update_platform_settings(
         settings = PlatformSettings()
     
     if settings_in.support_whatsapp is not None:
-        settings.support_whatsapp = settings_in.support_whatsapp
+        settings.support_whatsapp = settings_in.support_whatsapp.strip()
+    if settings_in.marketplace_whatsapp is not None:
+        cleaned_mp = settings_in.marketplace_whatsapp.strip()
+        settings.marketplace_whatsapp = cleaned_mp
+        if isinstance(settings.marketplace_theme, dict):
+            next_mp_theme = dict(settings.marketplace_theme)
+            next_mp_theme["whatsapp_number"] = cleaned_mp
+            settings.marketplace_theme = next_mp_theme
     if settings_in.support_email is not None:
         settings.support_email = settings_in.support_email
     if settings_in.platform_name is not None:

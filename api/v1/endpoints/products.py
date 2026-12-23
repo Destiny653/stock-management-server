@@ -6,8 +6,39 @@ from api import deps
 from core.uploads import build_upload_url, get_upload_dir
 from models.user import User
 from models.product import Product, ProductStatus
+from models.location import Location, LocationStatus, LocationType
 from models.alert import Alert, AlertType, AlertPriority
 from schemas.product import ProductCreate, ProductUpdate, ProductResponse
+
+
+async def _resolve_store_location_id(org_id: str, candidate_id: Optional[str]) -> Optional[str]:
+    """Return candidate_id if it is an active non-warehouse store location, else org's primary store."""
+    locs = await Location.find(
+        {
+            "organization_id": org_id,
+            "status": LocationStatus.ACTIVE,
+            "type": {"$ne": LocationType.WAREHOUSE},
+        }
+    ).to_list()
+    store_locs = [
+        l for l in locs
+        if str(l.type.value if hasattr(l.type, "value") else l.type).lower() != "warehouse"
+    ]
+    if not store_locs:
+        return None
+    if candidate_id:
+        match = next((l for l in store_locs if str(l.id) == str(candidate_id)), None)
+        if match:
+            return str(match.id)
+    store_locs.sort(
+        key=lambda l: (
+            1 if (l.latitude is not None and l.longitude is not None) else 0,
+            1 if str(l.type.value if hasattr(l.type, "value") else l.type).lower() == "store" else 0,
+            1 if l.is_central_hub else 0,
+        ),
+        reverse=True,
+    )
+    return str(store_locs[0].id)
 
 router = APIRouter()
 
@@ -125,6 +156,10 @@ async def create_product(
     for p_in in products_to_create:
         data = p_in.model_dump()
         data["organization_id"] = organization_id
+        # Always tag client-visible product to a STORE location (never a warehouse)
+        store_loc_id = await _resolve_store_location_id(str(organization_id), data.get("location_id"))
+        if store_loc_id:
+            data["location_id"] = store_loc_id
         product = Product(**data)
         await product.create()
         created_products.append(product)
@@ -235,6 +270,15 @@ async def update_product(
     # Prevent organization_id modification
     if "organization_id" in update_data:
         del update_data["organization_id"]
+
+    # Ensure storefront-visible product remains tagged to a STORE location (not a warehouse)
+    if "location_id" in update_data or not getattr(product, "location_id", None):
+        store_loc_id = await _resolve_store_location_id(
+            str(product.organization_id),
+            update_data.get("location_id", getattr(product, "location_id", None)),
+        )
+        if store_loc_id:
+            update_data["location_id"] = store_loc_id
 
     # Apply updates to the product object
     for key, value in update_data.items():

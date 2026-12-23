@@ -14,7 +14,7 @@ from models.product_review import ProductReview
 from models.storefront_order import StorefrontOrder, StorefrontOrderItem
 from models.category import Category
 from models.warehouse import Warehouse
-from models.location import Location
+from models.location import Location, LocationStatus, LocationType
 from models.alert import Alert, AlertType, AlertPriority
 from schemas.product_review import ReviewCreate, ReviewResponse
 from schemas.storefront_order import StorefrontOrderCreate, StorefrontOrderResponse
@@ -27,6 +27,50 @@ async def _get_config_by_slug(slug: str) -> StorefrontConfig:
     if not config:
         raise HTTPException(status_code=404, detail="Store not found")
     return config
+
+
+async def _resolve_store_locations(org_id: str):
+    """Return active client-facing STORE locations only (never internal warehouses)."""
+    locs = await Location.find(
+        {
+            "organization_id": org_id,
+            "status": LocationStatus.ACTIVE,
+            "type": {"$ne": LocationType.WAREHOUSE},
+        }
+    ).to_list()
+    store_locs = [
+        l for l in locs
+        if str(l.type.value if hasattr(l.type, "value") else l.type).lower() != "warehouse"
+    ]
+
+    def _rank(l: Location):
+        ltype = str(l.type.value if hasattr(l.type, "value") else l.type).lower()
+        has_coords = 1 if (l.latitude is not None and l.longitude is not None) else 0
+        is_store = 1 if ltype == "store" else 0
+        is_hub = 1 if l.is_central_hub else 0
+        return (has_coords, is_store, is_hub)
+
+    store_locs.sort(key=_rank, reverse=True)
+    return store_locs
+
+
+def _serialize_store_location(loc: Optional[Location]) -> Optional[dict]:
+    if not loc:
+        return None
+    ltype = str(loc.type.value if hasattr(loc.type, "value") else loc.type)
+    return {
+        "id": str(loc.id),
+        "name": loc.name,
+        "type": ltype,
+        "address": loc.address or "",
+        "city": loc.city or "",
+        "country": loc.country or "Cameroon",
+        "phone": loc.phone,
+        "latitude": loc.latitude,
+        "longitude": loc.longitude,
+        "is_central_hub": bool(loc.is_central_hub),
+        "has_pinned_location": bool(loc.latitude is not None and loc.longitude is not None),
+    }
 
 
 @router.get("/{slug}")
@@ -71,6 +115,12 @@ async def get_storefront(slug: str) -> Any:
     if not data.get("favicon_url"):
         data["favicon_url"] = data.get("logo_url") or org_logo
     data["organization_logo_url"] = org_logo
+    store_locs = await _resolve_store_locations(config.organization_id)
+    primary_loc = store_locs[0] if store_locs else None
+    serialized_primary = _serialize_store_location(primary_loc)
+    data["store_location"] = serialized_primary
+    data["store_locations"] = [_serialize_store_location(l) for l in store_locs]
+    data["has_store_location"] = bool(serialized_primary and serialized_primary["has_pinned_location"])
     return data
 
 
@@ -129,7 +179,7 @@ async def get_storefront_products(
         query["is_on_promotion"] = True
 
     if location:
-        location_query = {"$or": [{"location_id": location}, {"warehouse_id": location}]}
+        location_query = {"location_id": location}
         if "$or" in query:
             existing_or = query.pop("$or")
             query["$and"] = [{"$or": existing_or}, location_query]
@@ -205,6 +255,10 @@ async def get_storefront_products(
                 continue
             rating_map[pid] = (round(float(row.get("avg") or 0), 1), int(row.get("count") or 0))
 
+    store_locs = await _resolve_store_locations(org_id)
+    store_locs_by_id = {str(l.id): l for l in store_locs}
+    primary_store_loc = store_locs[0] if store_locs else None
+
     result = []
     for p in products:
         total_stock = sum(v.stock for v in p.variants)
@@ -254,6 +308,12 @@ async def get_storefront_products(
         if len(desc) > 180:
             desc = desc[:180] + "…"
 
+        prod_loc = (
+            store_locs_by_id.get(str(p.location_id))
+            if getattr(p, "location_id", None)
+            else None
+        ) or primary_store_loc
+
         result.append({
             "id": str(p.id),
             "name": p.name,
@@ -269,6 +329,13 @@ async def get_storefront_products(
             "review_count": review_count,
             "is_on_promotion": is_on_promotion,
             "is_promo_active": apply_promo,
+            "location_id": str(prod_loc.id) if prod_loc else None,
+            "location_name": prod_loc.name if prod_loc else config.store_name,
+            "city": prod_loc.city if prod_loc else "",
+            "address": (prod_loc.address if prod_loc and prod_loc.address else None) or (config.address or ""),
+            "latitude": prod_loc.latitude if prod_loc else None,
+            "longitude": prod_loc.longitude if prod_loc else None,
+            "has_pinned_location": bool(prod_loc and prod_loc.latitude is not None and prod_loc.longitude is not None),
             "created_at": p.created_at.isoformat(),
         })
 
@@ -324,6 +391,14 @@ async def get_storefront_product(slug: str, product_id: str) -> Any:
         
     lowest_price = min((v["unit_price"] for v in variants_dump), default=0) if variants_dump else 0
 
+    store_locs = await _resolve_store_locations(config.organization_id)
+    store_locs_by_id = {str(l.id): l for l in store_locs}
+    prod_loc = (
+        store_locs_by_id.get(str(product.location_id))
+        if getattr(product, "location_id", None)
+        else None
+    ) or (store_locs[0] if store_locs else None)
+
     return {
         "id": str(product.id),
         "name": product.name,
@@ -339,6 +414,13 @@ async def get_storefront_product(slug: str, product_id: str) -> Any:
         "review_count": len(reviews),
         "is_on_promotion": is_on_promotion,
         "is_promo_active": apply_promo,
+        "location_id": str(prod_loc.id) if prod_loc else None,
+        "location_name": prod_loc.name if prod_loc else config.store_name,
+        "city": prod_loc.city if prod_loc else "",
+        "address": (prod_loc.address if prod_loc and prod_loc.address else None) or (config.address or ""),
+        "latitude": prod_loc.latitude if prod_loc else None,
+        "longitude": prod_loc.longitude if prod_loc else None,
+        "has_pinned_location": bool(prod_loc and prod_loc.latitude is not None and prod_loc.longitude is not None),
         "reviews": [
             {
                 "id": str(r.id),
@@ -395,19 +477,10 @@ async def get_storefront_categories(slug: str) -> Any:
 
 @router.get("/{slug}/locations")
 async def get_storefront_locations(slug: str) -> Any:
-    """List available locations/warehouses for a storefront (public)."""
+    """List client-facing store locations for a storefront (public — never warehouses)."""
     config = await _get_config_by_slug(slug)
-    
-    warehouses = await Warehouse.find({"organization_id": config.organization_id}).to_list()
-    locations = await Location.find({"organization_id": config.organization_id}).to_list()
-    
-    result = []
-    for w in warehouses:
-        result.append({"id": str(w.id), "name": w.name, "type": "warehouse"})
-    for l in locations:
-        result.append({"id": str(l.id), "name": l.name, "type": "location"})
-        
-    return result
+    store_locs = await _resolve_store_locations(config.organization_id)
+    return [_serialize_store_location(l) for l in store_locs]
 
 
 @router.get("/{slug}/reviews/{product_id}")
