@@ -69,6 +69,7 @@ class StorefrontConfigCreate(BaseModel):
     contact_email: Optional[str] = None
     contact_phone: Optional[str] = None
     address: Optional[str] = None
+    excluded_category_names: List[str] = []
 
 
 class StorefrontConfigUpdate(BaseModel):
@@ -105,8 +106,8 @@ class StorefrontConfigUpdate(BaseModel):
     contact_email: Optional[str] = None
     accepted_payment_methods: Optional[List[str]] = None
     contact_phone: Optional[str] = None
-    contact_phone: Optional[str] = None
     address: Optional[str] = None
+    excluded_category_names: Optional[List[str]] = None
 
 
 from beanie import PydanticObjectId
@@ -148,6 +149,7 @@ class StorefrontConfigResponse(BaseModel):
     contact_phone: Optional[str] = None
     address: Optional[str] = None
     accepted_payment_methods: List[str] = []
+    excluded_category_names: List[str] = []
     created_at: datetime
     updated_at: datetime
 

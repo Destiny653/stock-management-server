@@ -51,7 +51,7 @@ async def update_storefront_config(
     if not org_id:
         raise HTTPException(status_code=400, detail="No organization associated with user")
 
-    if current_user.role not in ["admin", "manager"]:
+    if current_user.role not in ["admin", "administrator", "owner", "manager", "store_manager"]:
         raise HTTPException(status_code=403, detail="Only admins/managers can manage storefront")
 
     config = await StorefrontConfig.find_one({"organization_id": org_id})
@@ -107,6 +107,17 @@ async def update_storefront_config(
                 raise HTTPException(status_code=400, detail="This slug is already taken")
 
         await config.update({"$set": update_data})
+        # Keep Organization.logo_url in sync so marketplace cards/icons reflect logo changes
+        if "logo_url" in update_data:
+            try:
+                from beanie import PydanticObjectId
+                from models.organization import Organization
+                org = await Organization.get(PydanticObjectId(org_id))
+                if org:
+                    org.logo_url = update_data.get("logo_url") or None
+                    await org.save()
+            except Exception:
+                pass
         # Fetch the updated config to return the latest state
         updated_config = await StorefrontConfig.get(config.id)
         return updated_config
@@ -156,6 +167,16 @@ async def update_storefront_config(
             **data,
         )
         await config.create()
+        if data.get("logo_url"):
+            try:
+                from beanie import PydanticObjectId
+                from models.organization import Organization
+                org = await Organization.get(PydanticObjectId(org_id))
+                if org:
+                    org.logo_url = data.get("logo_url")
+                    await org.save()
+            except Exception:
+                pass
         return config
 
 
@@ -202,13 +223,16 @@ async def upload_storefront_image(
     current_user: User = Depends(deps.get_current_active_user),
 ) -> Any:
     """Upload a storefront image (hero, logo, banner). Accepts HEIC/HEIF."""
-    if current_user.role not in ["admin", "manager"]:
+    if current_user.role not in ["admin", "administrator", "owner", "manager", "store_manager"]:
         raise HTTPException(status_code=403, detail="Only admins/managers can upload images")
 
     from core.image_upload import prepare_image_upload
     from core.uploads import upload_to_gridfs
 
-    get_upload_dir("storefront")
+    try:
+        get_upload_dir("storefront")
+    except Exception:
+        pass
 
     file_bytes = await file.read()
     if not file_bytes:
@@ -217,9 +241,12 @@ async def upload_storefront_image(
     prepared_bytes, filename, content_type = prepare_image_upload(
         file_bytes, file.filename, file.content_type
     )
-    url = await upload_to_gridfs(
-        prepared_bytes, filename, bucket_name="storefront", content_type=content_type
-    )
+    try:
+        url = await upload_to_gridfs(
+            prepared_bytes, filename, bucket_name="storefront", content_type=content_type
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to save image to storage: {exc}")
     return {"url": url}
 
 
@@ -254,7 +281,7 @@ async def approve_review(
     if not org_id:
         raise HTTPException(status_code=400, detail="No organization associated with user")
 
-    if current_user.role not in ["admin", "manager"]:
+    if current_user.role not in ["admin", "administrator", "owner", "manager", "store_manager"]:
         raise HTTPException(status_code=403, detail="Only admins/managers can moderate reviews")
 
     try:
